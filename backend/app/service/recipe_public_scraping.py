@@ -7,12 +7,191 @@ from urllib.parse import urljoin, urlparse
 from flask import current_app
 from html_text import extract_text
 from app.models.tag import Tag
-from app.service.ingredient_parsing import completion, parseIngredientsStream
+from app.service.ingredient_parsing import (
+    IngredientParsingResult,
+    completion,
+    parseIngredientsStream,
+)
 from app.models import Recipe, Item, Household
 from app.config import SUPPORTED_LANGUAGES
 
 LLM_MODEL = os.getenv("LLM_MODEL")
 LLM_API_URL = os.getenv("LLM_API_URL")
+
+TARGET_YIELDS = 4
+STAPLE_WORDS = (
+    "wasser",
+    "pfeffer",
+    "salz",
+    "öl",
+    "essig",
+    "brüh",
+    "zucker",
+    "gewürzmischung",
+    "butter",
+)
+
+_UNICODE_FRACTIONS = {
+    "¼": "1/4",
+    "½": "1/2",
+    "¾": "3/4",
+    "⅓": "1/3",
+    "⅔": "2/3",
+    "⅛": "1/8",
+    "⅜": "3/8",
+    "⅝": "5/8",
+    "⅞": "7/8",
+}
+
+_LEADING_AMOUNT_RE = re.compile(
+    r"^\s*(?P<amount>\d+\s+\d+/\d+|\d+/\d+|\d+(?:[.,]\d+)?)"
+    r"(?:\s*(?P<sep>[-–])\s*(?P<amount2>\d+\s+\d+/\d+|\d+/\d+|\d+(?:[.,]\d+)?))?"
+    r"(?P<rest>.*)$"
+)
+
+
+def _parse_number(raw: str) -> float:
+    raw = raw.strip()
+    if " " in raw and "/" in raw:
+        whole, frac = raw.split(None, 1)
+        num, den = frac.split("/", 1)
+        return float(whole) + float(num) / float(den)
+    if "/" in raw:
+        num, den = raw.split("/", 1)
+        return float(num) / float(den)
+    return float(raw.replace(",", "."))
+
+
+def _format_amount(value: float | int | None) -> str:
+    if value is None:
+        return ""
+    fval = float(value)
+    if fval <= 0:
+        return ""
+    rounded = round(fval, 2)
+    if abs(rounded - round(rounded)) < 1e-6:
+        return str(int(round(rounded)))
+    if abs(rounded * 10 - round(rounded * 10)) < 1e-6:
+        return f"{rounded:.1f}"
+    return f"{rounded:.2f}".rstrip("0").rstrip(".")
+
+
+def scale_description(description: str | None, factor: float) -> str:
+    if not description:
+        return ""
+    text = description.strip()
+    if not text or abs(factor - 1.0) < 1e-9:
+        return text
+    for uni, ascii_frac in _UNICODE_FRACTIONS.items():
+        text = text.replace(uni, ascii_frac)
+    match = _LEADING_AMOUNT_RE.match(text)
+    if not match:
+        return text
+    try:
+        scaled1 = _format_amount(_parse_number(match.group("amount")) * factor)
+        if match.group("amount2"):
+            scaled2 = _format_amount(_parse_number(match.group("amount2")) * factor)
+            return f"{scaled1}{match.group('sep')}{scaled2}{match.group('rest')}".strip()
+        return f"{scaled1}{match.group('rest')}".strip()
+    except (ValueError, ZeroDivisionError):
+        return text
+
+
+def _find_hellofresh_recipe_obj(obj: Any, depth: int = 0) -> dict[str, Any] | None:
+    if depth > 10 or not isinstance(obj, (dict, list)):
+        return None
+    if isinstance(obj, dict):
+        if isinstance(obj.get("yields"), list) and isinstance(
+            obj.get("ingredients"), list
+        ):
+            return obj
+        for value in obj.values():
+            found = _find_hellofresh_recipe_obj(value, depth + 1)
+            if found:
+                return found
+    else:
+        for item in obj:
+            found = _find_hellofresh_recipe_obj(item, depth + 1)
+            if found:
+                return found
+    return None
+
+
+def parse_hellofresh_next_data(
+    url: str, html: str, target_yields: int = TARGET_YIELDS
+) -> tuple[str | None, list[IngredientParsingResult]] | None:
+    hostname = (urlparse(url).hostname or "").lower()
+    if "hellofresh." not in hostname:
+        return None
+
+    match = re.search(
+        r'<script[^>]+id=["\']__NEXT_DATA__["\'][^>]*>(.*?)</script>',
+        html,
+        re.DOTALL | re.IGNORECASE,
+    )
+    if not match:
+        return None
+
+    try:
+        data = json.loads(match.group(1))
+    except (ValueError, TypeError):
+        return None
+
+    rec = _find_hellofresh_recipe_obj(data)
+    if not rec:
+        return None
+
+    yields_list = [
+        y
+        for y in rec.get("yields", [])
+        if isinstance(y, dict) and isinstance(y.get("ingredients"), list)
+    ]
+    if not yields_list:
+        return None
+
+    selected = next(
+        (y for y in yields_list if y.get("yields") == target_yields), None
+    )
+    scale_factor = 1.0
+    if not selected:
+        selected = min(
+            yields_list,
+            key=lambda y: abs(int(y.get("yields") or 0) - target_yields),
+        )
+        base_yields = int(selected.get("yields") or 0)
+        if base_yields > 0:
+            scale_factor = target_yields / base_yields
+
+    id_to_name: dict[str, str] = {}
+    for ing in rec.get("ingredients", []):
+        if isinstance(ing, dict) and ing.get("id") and ing.get("name"):
+            id_to_name[str(ing["id"])] = str(ing["name"]).strip()
+
+    parsed: list[IngredientParsingResult] = []
+    for entry in selected.get("ingredients", []):
+        if not isinstance(entry, dict):
+            continue
+        ing_id = str(entry.get("id") or "")
+        name = id_to_name.get(ing_id)
+        if not name:
+            continue
+        raw_amount = entry.get("amount")
+        unit = str(entry.get("unit") or "").strip()
+        if raw_amount is not None and float(raw_amount) > 0:
+            amount_str = _format_amount(float(raw_amount) * scale_factor)
+            description = f"{amount_str} {unit}".strip() if unit else amount_str
+        else:
+            description = ""
+        original_text = f"{description} {name}".strip()
+        parsed.append(IngredientParsingResult(original_text, name, description, False))
+
+    title = None
+    rec_name = str(rec.get("name") or "").strip()
+    rec_headline = str(rec.get("headline") or "").strip()
+    if rec_name:
+        title = f"{rec_name} {rec_headline}".strip()[:128] if rec_headline else rec_name[:128]
+
+    return title, parsed
 
 
 def scrape_html(*args, **kwargs):
@@ -124,9 +303,12 @@ def scrapeHTMLStream(
         RecipeScrapersExceptions,
     ):
         pass
+    hellofresh_data = parse_hellofresh_next_data(url, html, TARGET_YIELDS)
+    if hellofresh_data and hellofresh_data[0]:
+        recipe.name = hellofresh_data[0]
     try:
         yields = re.search(r"\d*", scraper.yields())
-        if yields:
+        if yields and yields.group():
             recipe.yields = int(yields.group())
     except (
         NotImplementedError,
@@ -136,6 +318,8 @@ def scrapeHTMLStream(
         RecipeScrapersExceptions,
     ):
         pass
+    original_yields = recipe.yields or 0
+    recipe.yields = TARGET_YIELDS
     description = ""
     try:
         description = scraper.description() + "\n\n"
@@ -161,40 +345,41 @@ def scrapeHTMLStream(
     recipe.photo = fixRelativeUrl(scraper.image(), url)
     recipe.source = url
     items = {}
-    # Relies on site meta data to detect language. Possible mismatch if there is a spanish recipe on a english website
-    sourceLanguageCode = ""
-    try:
-        sourceLanguageCode = scraper.language() or ""
-    except RecipeScrapersExceptions:
-        pass
-    parsed_ingredients = yield from parseIngredientsStream(
-        scraper.ingredients(), household.language, sourceLanguageCode, household
-    )
+    if hellofresh_data and hellofresh_data[1]:
+        parsed_ingredients = hellofresh_data[1]
+        scale_factor = 1.0
+    else:
+        # Relies on site meta data to detect language. Possible mismatch if there is a spanish recipe on a english website
+        sourceLanguageCode = ""
+        try:
+            sourceLanguageCode = scraper.language() or ""
+        except RecipeScrapersExceptions:
+            pass
+        parsed_ingredients = yield from parseIngredientsStream(
+            scraper.ingredients(), household.language, sourceLanguageCode, household
+        )
+        scale_factor = (
+            TARGET_YIELDS / original_yields
+            if original_yields > 0 and original_yields != TARGET_YIELDS
+            else 1.0
+        )
     for ingredient in parsed_ingredients:
         name = ingredient.name if ingredient.name else ingredient.originalText or ""
 
-        if any(
-            word in name.lower()
-            for word in [
-                "wasser",
-                "pfeffer",
-                "salz",
-                "öl",
-                "essig",
-                "brüh",
-                "zucker",
-                "gewürzmischung",
-                "butter",
-            ]
-        ):
+        if any(word in name.lower() for word in STAPLE_WORDS):
             continue
 
-        item = Item.find_name_starts_with(household.id, name)
+        item_description = (
+            scale_description(ingredient.description, scale_factor)
+            if scale_factor != 1.0
+            else (ingredient.description or "")
+        )
+        item = Item.find_by_name(household.id, name)
         if not item:
             # Auto-create new items if they don't exist
             item = Item.create_by_name(household.id, name)
         items[ingredient.originalText] = item.obj_to_dict() | {
-            "description": ingredient.description,
+            "description": item_description,
             "optional": ingredient.optional,
         }
     return {
@@ -233,7 +418,7 @@ You are a recipe creator for the recipe app KitchenOwl. Create the recipe the sc
 - name: the recipe title
 - description: markdown, a short introduction followed by a numbered list of preparation steps. It supports following additional markdown: ingredient pills allow you to reference ingredients from inside your recipes' description and automatically add amounts to it. It's case-insensitive and uses underscores for spaces. `@ingredient_name` You can also override the item description for that text occurrence by using curly braces: `@ingredient_name{{300g}}`
 - time, prep_time, cook_time: minutes (time is the total time)
-- yields: number of servings
+- yields: always {TARGET_YIELDS} (scale all ingredient amounts to {TARGET_YIELDS} servings)
 - tags: optional, a list of tags for the recipe from the following list: {", ".join(tag.name for tag in household_tags)}
 - items: the ingredients. name is the singular ingredient name without amounts, description is the amount and unit (e.g. "200 g" or "2"), optional is true only for garnishes or optional extras, original_text is the original text of the ingredient as scraped from the website
 - If an ingredient matches one of the existing ingredients, use the existing name exactly. Existing ingredients: {json.dumps(existing, ensure_ascii=False)}
@@ -306,7 +491,7 @@ Return only JSON and nothing else.
             "time": int(data.get("time") or 0),
             "prep_time": int(data.get("prep_time") or 0),
             "cook_time": int(data.get("cook_time") or 0),
-            "yields": int(data.get("yields") or 0),
+            "yields": TARGET_YIELDS,
             "tags": tags,
             "items": list(items.values()),
         }
